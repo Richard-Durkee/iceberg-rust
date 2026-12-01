@@ -138,6 +138,13 @@ where
         // Collect all output items into the output collection type
         Ok(O::from_iter(self.output))
     }
+
+    async fn abort(mut self) -> Result<()> {
+        match self.current_writer.take() {
+            Some(mut writer) => writer.abort().await,
+            None => Ok(()),
+        }
+    }
 }
 
 #[cfg(test)]

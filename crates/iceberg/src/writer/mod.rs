@@ -415,6 +415,13 @@ pub trait IcebergWriter<I = DefaultInput, O = DefaultOutput>: Send + 'static {
     /// # NOTE
     /// After close, regardless of success or failure, the writer should never be used again, otherwise the writer will panic.
     async fn close(&mut self) -> Result<O>;
+    /// Discards the files still being written, for example after a failed
+    /// write. Files that were already completed are left in place.
+    ///
+    /// The writer must not be used afterwards. The default does nothing.
+    async fn abort(&mut self) -> Result<()> {
+        Ok(())
+    }
 }
 
 /// The current file status of the Iceberg writer.

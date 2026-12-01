@@ -566,6 +566,12 @@ impl FileWrite for AesGcmFileWrite {
 
         self.inner.close().await
     }
+
+    async fn abort(&mut self) -> Result<()> {
+        self.closed = true;
+        self.buffer.clear();
+        self.inner.abort().await
+    }
 }
 
 #[cfg(test)]

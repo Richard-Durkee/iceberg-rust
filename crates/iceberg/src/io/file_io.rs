@@ -385,6 +385,15 @@ pub trait FileWrite: Send + Unpin + 'static {
     ///
     /// Calling close on closed file will generate an error.
     async fn close(&mut self) -> Result<FileMetadata>;
+
+    /// Discards the file instead of completing it, releasing any partial
+    /// upload the storage holds for it.
+    ///
+    /// The writer must not be used afterwards. The default does nothing,
+    /// which suits storages that hold no state for an unfinished file.
+    async fn abort(&mut self) -> Result<()> {
+        Ok(())
+    }
 }
 
 /// Output file is used for writing to files..

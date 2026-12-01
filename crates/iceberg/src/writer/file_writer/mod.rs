@@ -49,4 +49,10 @@ pub trait FileWriter<O = DefaultOutput>: Send + CurrentFileStatus + 'static {
     fn write(&mut self, batch: &RecordBatch) -> impl Future<Output = Result<()>> + Send;
     /// Close file writer.
     fn close(self) -> impl Future<Output = Result<O>> + Send;
+    /// Discards the file being written instead of completing it.
+    fn abort(self) -> impl Future<Output = Result<()>> + Send
+    where Self: Sized {
+        drop(self);
+        std::future::ready(Ok(()))
+    }
 }

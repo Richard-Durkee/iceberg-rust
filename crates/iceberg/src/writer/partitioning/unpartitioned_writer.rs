@@ -100,6 +100,15 @@ where
         }
         Ok(O::from_iter(self.output))
     }
+
+    /// Discards the file still being written. Files that were already
+    /// completed are left in place.
+    pub async fn abort(mut self) -> Result<()> {
+        match self.writer.take() {
+            Some(mut writer) => writer.abort().await,
+            None => Ok(()),
+        }
+    }
 }
 
 #[cfg(test)]

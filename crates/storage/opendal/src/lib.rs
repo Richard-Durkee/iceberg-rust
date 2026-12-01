@@ -929,6 +929,15 @@ impl FileWrite for OpenDalWriter {
             size: self.bytes_written,
         })
     }
+
+    async fn abort(&mut self) -> Result<()> {
+        match opendal::Writer::abort(&mut self.inner).await {
+            // Services that write in place, such as the local file system
+            // without an atomic write directory, leave removal to the caller.
+            Err(err) if err.kind() == opendal::ErrorKind::Unsupported => Ok(()),
+            result => result.map_err(from_opendal_error),
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1198,6 +1207,19 @@ mod tests {
     fn test_default_memory_operator() {
         let op = default_memory_operator();
         assert_eq!(op.info().scheme().to_string(), "memory");
+    }
+
+    #[cfg(feature = "opendal-fs")]
+    #[tokio::test]
+    async fn test_writer_abort_on_local_fs_succeeds() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = format!("file:{}/aborted", dir.path().display());
+        let storage = Arc::new(OpenDalStorage::LocalFs {
+            client_config: OpenDalClientConfig::default(),
+        });
+        let mut writer = storage.writer(&path).await.unwrap();
+        writer.write(Bytes::from_static(b"partial")).await.unwrap();
+        writer.abort().await.unwrap();
     }
 
     #[cfg(feature = "opendal-memory")]

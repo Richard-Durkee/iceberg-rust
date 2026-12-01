@@ -87,6 +87,13 @@ where
         }
     }
 
+    async fn abort(&mut self) -> Result<()> {
+        match self.inner.take() {
+            Some(writer) => writer.abort().await,
+            None => Ok(()),
+        }
+    }
+
     async fn close(&mut self) -> Result<Vec<DataFile>> {
         if let Some(writer) = self.inner.take() {
             writer

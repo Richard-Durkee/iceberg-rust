@@ -53,4 +53,13 @@ pub trait PartitioningWriter<I = DefaultInput, O = DefaultOutput>: Send + 'stati
     ///
     /// The accumulated output from all write operations.
     async fn close(self) -> Result<O>;
+
+    /// Discards the files still being written, for example after a failed
+    /// write. Files that were already completed are left in place.
+    ///
+    /// The default does nothing.
+    async fn abort(self) -> Result<()>
+    where Self: Sized {
+        Ok(())
+    }
 }

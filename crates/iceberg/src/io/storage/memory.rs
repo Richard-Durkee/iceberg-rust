@@ -331,6 +331,12 @@ impl FileWrite for MemoryFileWrite {
         self.closed = true;
         Ok(FileMetadata { size })
     }
+
+    async fn abort(&mut self) -> Result<()> {
+        self.buffer.clear();
+        self.closed = true;
+        Ok(())
+    }
 }
 
 #[cfg(test)]

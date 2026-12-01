@@ -237,6 +237,15 @@ where
 
         Ok(self.data_file_builders)
     }
+
+    /// Discards the file currently being written. Files that were already
+    /// completed are left in place.
+    pub async fn abort(self) -> Result<()> {
+        match self.inner {
+            Some(current_writer) => current_writer.abort().await,
+            None => Ok(()),
+        }
+    }
 }
 
 impl<B: FileWriterBuilder, L: LocationGenerator, F: FileNameGenerator> CurrentFileStatus

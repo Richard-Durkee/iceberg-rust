@@ -781,9 +781,19 @@ impl FileWriter for ParquetWriter {
             None => return Ok(vec![]),
         };
 
-        let metadata = writer.finish().await.map_err(|err| {
-            Error::new(ErrorKind::Unexpected, "Failed to finish parquet writer.").with_source(err)
-        })?;
+        let metadata = match writer.finish().await {
+            Ok(metadata) => metadata,
+            Err(err) => {
+                // Discard the file that failed to complete. The finish error
+                // is the one to report.
+                self.inner_writer = Some(writer);
+                let _ = self.abort_file().await;
+                return Err(
+                    Error::new(ErrorKind::Unexpected, "Failed to finish parquet writer.")
+                        .with_source(err),
+                );
+            }
+        };
 
         let written_size = writer.bytes_written();
 
@@ -808,6 +818,23 @@ impl FileWriter for ParquetWriter {
                 self.key_metadata,
             )?])
         }
+    }
+
+    async fn abort(self) -> Result<()> {
+        self.abort_file().await
+    }
+}
+
+impl ParquetWriter {
+    async fn abort_file(mut self) -> Result<()> {
+        let Some(writer) = self.inner_writer.take() else {
+            // Nothing was written, so the file was never created.
+            return Ok(());
+        };
+        let aborted = writer.into_inner().0.abort().await;
+        // Storages without upload state have already written a partial file.
+        let deleted = self.output_file.delete().await;
+        aborted.and(deleted)
     }
 }
 
@@ -1073,6 +1100,159 @@ mod tests {
         let mut visitor = IndexByParquetPathName::new();
         let err = visit_schema(&schema, &mut visitor).unwrap_err();
         assert_eq!(err.kind(), ErrorKind::FeatureUnsupported, "{err}");
+    }
+
+    mod abort {
+        use std::sync::Mutex;
+
+        use ::serde::{Deserialize, Serialize};
+        use async_trait::async_trait;
+        use bytes::Bytes;
+        use futures::stream::BoxStream;
+
+        use super::*;
+        use crate::io::{FileMetadata, FileRead, FileWrite, InputFile, MemoryStorage, Storage};
+
+        /// In-memory files whose writers record `abort` calls and can fail
+        /// to close, as an object store upload can.
+        #[derive(Debug, Clone, Default, Serialize, Deserialize)]
+        struct UploadStorage {
+            #[serde(skip)]
+            files: MemoryStorage,
+            #[serde(skip)]
+            aborts: Arc<Mutex<usize>>,
+            #[serde(skip)]
+            deletes: Arc<Mutex<Vec<String>>>,
+            fail_close: bool,
+        }
+
+        struct UploadWrite {
+            inner: Box<dyn FileWrite>,
+            aborts: Arc<Mutex<usize>>,
+            fail_close: bool,
+        }
+
+        #[async_trait]
+        impl FileWrite for UploadWrite {
+            async fn write(&mut self, bs: Bytes) -> crate::Result<()> {
+                self.inner.write(bs).await
+            }
+
+            async fn close(&mut self) -> crate::Result<FileMetadata> {
+                if self.fail_close {
+                    return Err(Error::new(ErrorKind::Unexpected, "upload failed"));
+                }
+                self.inner.close().await
+            }
+
+            async fn abort(&mut self) -> crate::Result<()> {
+                *self.aborts.lock().unwrap() += 1;
+                self.inner.abort().await
+            }
+        }
+
+        #[async_trait]
+        #[typetag::serde]
+        impl Storage for UploadStorage {
+            async fn exists(&self, path: &str) -> crate::Result<bool> {
+                self.files.exists(path).await
+            }
+
+            async fn metadata(&self, path: &str) -> crate::Result<FileMetadata> {
+                self.files.metadata(path).await
+            }
+
+            async fn read(&self, path: &str) -> crate::Result<Bytes> {
+                self.files.read(path).await
+            }
+
+            async fn reader(&self, path: &str) -> crate::Result<Box<dyn FileRead>> {
+                self.files.reader(path).await
+            }
+
+            async fn write(&self, path: &str, bs: Bytes) -> crate::Result<()> {
+                self.files.write(path, bs).await
+            }
+
+            async fn writer(&self, path: &str) -> crate::Result<Box<dyn FileWrite>> {
+                Ok(Box::new(UploadWrite {
+                    inner: self.files.writer(path).await?,
+                    aborts: self.aborts.clone(),
+                    fail_close: self.fail_close,
+                }))
+            }
+
+            async fn delete(&self, path: &str) -> crate::Result<()> {
+                self.deletes.lock().unwrap().push(path.to_string());
+                self.files.delete(path).await
+            }
+
+            async fn delete_prefix(&self, path: &str) -> crate::Result<()> {
+                self.files.delete_prefix(path).await
+            }
+
+            async fn delete_stream(&self, paths: BoxStream<'static, String>) -> crate::Result<()> {
+                self.files.delete_stream(paths).await
+            }
+
+            fn new_input(&self, path: &str) -> crate::Result<InputFile> {
+                Ok(InputFile::new(Arc::new(self.clone()), path.to_string()))
+            }
+
+            fn new_output(&self, path: &str) -> crate::Result<OutputFile> {
+                Ok(OutputFile::new(Arc::new(self.clone()), path.to_string()))
+            }
+        }
+
+        const PATH: &str = "memory:///data/aborted.parquet";
+
+        async fn writer_with_rows(storage: &UploadStorage) -> crate::Result<ParquetWriter> {
+            let schema = Arc::new(arrow_schema::Schema::new(vec![
+                Field::new("col", DataType::Int64, true).with_metadata(HashMap::from([(
+                    PARQUET_FIELD_ID_META_KEY.to_string(),
+                    "0".to_string(),
+                )])),
+            ]));
+            let batch = RecordBatch::try_new(schema.clone(), vec![Arc::new(
+                Int64Array::from_iter_values(0..1024),
+            ) as ArrayRef])
+            .unwrap();
+            let mut writer = ParquetWriterBuilder::new(
+                WriterProperties::builder().build(),
+                Arc::new(schema.as_ref().try_into().unwrap()),
+            )
+            .build(OutputFile::new(Arc::new(storage.clone()), PATH.to_string()))
+            .await?;
+            writer.write(&batch).await?;
+            Ok(writer)
+        }
+
+        #[tokio::test]
+        async fn test_parquet_writer_abort_discards_the_file() -> crate::Result<()> {
+            let storage = UploadStorage::default();
+            let writer = writer_with_rows(&storage).await?;
+
+            writer.abort().await?;
+
+            assert_eq!(*storage.aborts.lock().unwrap(), 1);
+            assert_eq!(*storage.deletes.lock().unwrap(), vec![PATH.to_string()]);
+            Ok(())
+        }
+
+        #[tokio::test]
+        async fn test_parquet_writer_aborts_the_upload_when_close_fails() -> crate::Result<()> {
+            let storage = UploadStorage {
+                fail_close: true,
+                ..Default::default()
+            };
+            let writer = writer_with_rows(&storage).await?;
+
+            assert!(writer.close().await.is_err());
+
+            assert_eq!(*storage.aborts.lock().unwrap(), 1);
+            assert_eq!(*storage.deletes.lock().unwrap(), vec![PATH.to_string()]);
+            Ok(())
+        }
     }
 
     #[tokio::test]

@@ -105,12 +105,31 @@ where
 
     async fn close(mut self) -> Result<O> {
         // Close all partition writers
-        for (_, mut writer) in self.partition_writers {
-            self.output.extend(writer.close().await?);
+        let mut writers = self.partition_writers.into_values();
+        while let Some(mut writer) = writers.next() {
+            match writer.close().await {
+                Ok(output) => self.output.extend(output),
+                Err(err) => {
+                    // The failed writer discarded its own files. Discard the
+                    // ones still open, so no upload is left behind.
+                    for mut writer in writers {
+                        let _ = writer.abort().await;
+                    }
+                    return Err(err);
+                }
+            }
         }
 
         // Collect all output items into the output collection type
         Ok(O::from_iter(self.output))
+    }
+
+    async fn abort(self) -> Result<()> {
+        let mut result = Ok(());
+        for (_, mut writer) in self.partition_writers {
+            result = result.and(writer.abort().await);
+        }
+        result
     }
 }
 
@@ -380,6 +399,125 @@ mod tests {
             "Missing ASIA partition"
         );
 
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_fanout_writer_abort_removes_open_files() -> Result<()> {
+        let temp_dir = TempDir::new()?;
+        let file_io = FileIO::new_with_fs();
+        let location_gen = DefaultLocationGenerator::with_data_location(
+            temp_dir.path().to_str().unwrap().to_string(),
+        );
+        let file_name_gen =
+            DefaultFileNameGenerator::new("test".to_string(), None, DataFileFormat::Parquet);
+        let schema = Arc::new(
+            crate::spec::Schema::builder()
+                .with_schema_id(1)
+                .with_fields(vec![
+                    NestedField::required(1, "id", Type::Primitive(PrimitiveType::Int)).into(),
+                ])
+                .build()?,
+        );
+        let partition_spec = PartitionSpec::builder(schema.clone()).build()?;
+        let rolling_writer_builder = RollingFileWriterBuilder::new_with_default_file_size(
+            ParquetWriterBuilder::new(WriterProperties::builder().build(), schema.clone()),
+            file_io,
+            location_gen,
+            file_name_gen,
+        );
+        let mut writer = FanoutWriter::new(DataFileWriterBuilder::new(rolling_writer_builder));
+
+        let arrow_schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int32, false).with_metadata(HashMap::from([(
+                PARQUET_FIELD_ID_META_KEY.to_string(),
+                1.to_string(),
+            )])),
+        ]));
+        for region in ["US", "EU"] {
+            let key = PartitionKey::new(
+                partition_spec.clone(),
+                schema.clone(),
+                Struct::from_iter([Some(Literal::string(region))]),
+            );
+            let batch = RecordBatch::try_new(arrow_schema.clone(), vec![Arc::new(
+                Int32Array::from(vec![1, 2]),
+            )])?;
+            writer.write(key, batch).await?;
+        }
+        assert_eq!(std::fs::read_dir(temp_dir.path())?.count(), 2);
+
+        writer.abort().await?;
+
+        assert_eq!(std::fs::read_dir(temp_dir.path())?.count(), 0);
+        Ok(())
+    }
+
+    /// Records calls on writers whose `close` always fails.
+    #[derive(Clone, Default)]
+    struct FailingCloseBuilder {
+        closes: Arc<std::sync::Mutex<usize>>,
+        aborts: Arc<std::sync::Mutex<usize>>,
+    }
+
+    struct FailingCloseWriter(FailingCloseBuilder);
+
+    #[async_trait]
+    impl IcebergWriterBuilder for FailingCloseBuilder {
+        type R = FailingCloseWriter;
+
+        async fn build(&self, _partition_key: Option<PartitionKey>) -> Result<Self::R> {
+            Ok(FailingCloseWriter(self.clone()))
+        }
+    }
+
+    #[async_trait]
+    impl IcebergWriter for FailingCloseWriter {
+        async fn write(&mut self, _input: RecordBatch) -> Result<()> {
+            Ok(())
+        }
+
+        async fn close(&mut self) -> Result<Vec<crate::spec::DataFile>> {
+            *self.0.closes.lock().unwrap() += 1;
+            Err(Error::new(ErrorKind::Unexpected, "close failed"))
+        }
+
+        async fn abort(&mut self) -> Result<()> {
+            *self.0.aborts.lock().unwrap() += 1;
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn test_fanout_writer_close_failure_aborts_other_partitions() -> Result<()> {
+        let schema = Arc::new(
+            crate::spec::Schema::builder()
+                .with_schema_id(1)
+                .with_fields(vec![
+                    NestedField::required(1, "id", Type::Primitive(PrimitiveType::Int)).into(),
+                ])
+                .build()?,
+        );
+        let partition_spec = PartitionSpec::builder(schema.clone()).build()?;
+        let builder = FailingCloseBuilder::default();
+        let mut writer = FanoutWriter::new(builder.clone());
+        let batch = RecordBatch::try_new(
+            Arc::new(Schema::new(vec![Field::new("id", DataType::Int32, false)])),
+            vec![Arc::new(Int32Array::from(vec![1]))],
+        )?;
+        for region in ["US", "EU", "ASIA"] {
+            let key = PartitionKey::new(
+                partition_spec.clone(),
+                schema.clone(),
+                Struct::from_iter([Some(Literal::string(region))]),
+            );
+            writer.write(key, batch.clone()).await?;
+        }
+
+        assert!(writer.close().await.is_err());
+
+        assert_eq!(*builder.closes.lock().unwrap(), 1);
+        assert_eq!(*builder.aborts.lock().unwrap(), 2);
         Ok(())
     }
 
