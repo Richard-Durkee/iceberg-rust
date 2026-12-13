@@ -5187,19 +5187,25 @@ mod tests {
 
         let config_mock = create_config_mock(&mut server).await;
 
+        // The commit reloads the table it started from, so serve the same table
+        // as `table1` below: a different table UUID would fail the commit.
         let load_table_mock = server
             .mock("GET", "/v1/namespaces/ns1/tables/test1")
             .with_status(200)
             .with_body_from_file(format!(
                 "{}/testdata/{}",
                 env!("CARGO_MANIFEST_DIR"),
-                "load_table_response.json"
+                "create_table_response.json"
             ))
             .create_async()
             .await;
 
         let update_table_mock = server
             .mock("POST", "/v1/namespaces/ns1/tables/test1")
+            .match_body(Matcher::AllOf(vec![
+                Matcher::Regex("assert-table-uuid".to_string()),
+                Matcher::Regex("bf289591-dcc0-4234-ad4f-5c3eed811a29".to_string()),
+            ]))
             .with_status(200)
             .with_body_from_file(format!(
                 "{}/testdata/{}",
@@ -5331,13 +5337,15 @@ mod tests {
 
         let config_mock = create_config_mock(&mut server).await;
 
+        // The commit reloads the table it started from, so serve the same table
+        // as `table1` below: a different table UUID would fail the commit.
         let load_table_mock = server
             .mock("GET", "/v1/namespaces/ns1/tables/test1")
             .with_status(200)
             .with_body_from_file(format!(
                 "{}/testdata/{}",
                 env!("CARGO_MANIFEST_DIR"),
-                "load_table_response.json"
+                "create_table_response.json"
             ))
             .create_async()
             .await;

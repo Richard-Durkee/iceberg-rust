@@ -68,6 +68,7 @@ use std::time::Duration;
 
 use backon::{BackoffBuilder, ExponentialBackoff, ExponentialBuilder, RetryableWithContext};
 pub use update_schema::AddColumn;
+use uuid::Uuid;
 
 use crate::error::Result;
 use crate::spec::TableProperties;
@@ -86,6 +87,9 @@ use crate::{Catalog, Error, ErrorKind, TableCommit, TableRequirement, TableUpdat
 /// Table transaction.
 pub struct Transaction {
     table: Table,
+    /// The UUID of the table the transaction started from. `table` is replaced by
+    /// the reloaded table on retries, so keep this to check every attempt against.
+    table_uuid: Uuid,
     actions: Vec<TransactionActionEntry>,
 }
 
@@ -94,6 +98,7 @@ impl Transaction {
     pub fn new(table: &Table) -> Self {
         Self {
             table: table.clone(),
+            table_uuid: table.metadata().uuid(),
             actions: vec![],
         }
     }
@@ -199,6 +204,10 @@ impl Transaction {
     ///
     /// Returns `ErrorKind::PreconditionFailed` if the table is read-only
     /// (`Table::readonly()`), even when the transaction has no actions.
+    ///
+    /// Returns a non-retryable `ErrorKind::CatalogCommitConflicts` if the table was
+    /// replaced since the transaction started, i.e. its identifier now names a table
+    /// with a different UUID.
     pub async fn commit(self, catalog: &dyn Catalog) -> Result<Table> {
         if self.table.readonly() {
             return Err(Error::new(
@@ -246,6 +255,23 @@ impl Transaction {
     async fn do_commit(&mut self, catalog: &dyn Catalog) -> Result<Table> {
         let refreshed = catalog.load_table(self.table.identifier()).await?;
 
+        // The identifier can now name a different table: the one this transaction
+        // started from may have been dropped and another created in its place, or
+        // renamed. Rebasing would apply our changes to that other table, so fail
+        // instead, without retrying. A nil UUID means the starting metadata has none
+        // (some v1 tables), so there is nothing to compare.
+        let uuid = self.table_uuid;
+        let refreshed_uuid = refreshed.metadata().uuid();
+        if !uuid.is_nil() && uuid != refreshed_uuid {
+            return Err(Error::new(
+                ErrorKind::CatalogCommitConflicts,
+                "Cannot commit: the table was replaced since the transaction started",
+            )
+            .with_context("table", self.table.identifier().to_string())
+            .with_context("expected", uuid.to_string())
+            .with_context("found", refreshed_uuid.to_string()));
+        }
+
         if self.table.metadata() != refreshed.metadata()
             || self.table.metadata_location() != refreshed.metadata_location()
         {
@@ -255,7 +281,14 @@ impl Transaction {
 
         let mut current_table = self.table.clone();
         let mut existing_updates: Vec<TableUpdate> = vec![];
-        let mut existing_requirements: Vec<TableRequirement> = vec![];
+        // Assert the UUID in the commit too, so the catalog also rejects a table
+        // replaced after the load above. Actions that assert it themselves are
+        // deduplicated against this one.
+        let mut existing_requirements: Vec<TableRequirement> = if uuid.is_nil() {
+            vec![]
+        } else {
+            vec![TableRequirement::UuidMatch { uuid }]
+        };
 
         for entry in self.actions.iter_mut() {
             let action_commit = entry.commit(&current_table).await?;
@@ -338,6 +371,35 @@ mod tests {
         Table::builder()
             .metadata(resp)
             .metadata_location("s3://bucket/test/location/metadata/v1.json")
+            .identifier(TableIdent::from_strs(["ns1", "test1"]).unwrap())
+            .file_io(FileIO::new_with_memory())
+            .runtime(test_runtime())
+            .build()
+            .unwrap()
+    }
+
+    /// `make_v2_table`, with its table UUID set to `uuid`, or removed for `None`
+    /// (on v1 metadata, as v2 requires one).
+    fn make_table_with_uuid(uuid: Option<&str>) -> Table {
+        let fixture = if uuid.is_some() {
+            "TableMetadataV2Valid.json"
+        } else {
+            "TableMetadataV1Valid.json"
+        };
+        let file = File::open(format!(
+            "{}/testdata/table_metadata/{fixture}",
+            env!("CARGO_MANIFEST_DIR"),
+        ))
+        .unwrap();
+        let mut json: serde_json::Value = serde_json::from_reader(BufReader::new(file)).unwrap();
+        let fields = json.as_object_mut().unwrap();
+        match uuid {
+            Some(uuid) => fields.insert("table-uuid".to_string(), uuid.into()),
+            None => fields.remove("table-uuid"),
+        };
+        Table::builder()
+            .metadata(serde_json::from_value::<TableMetadata>(json).unwrap())
+            .metadata_location("s3://bucket/test/location/metadata/v2.json")
             .identifier(TableIdent::from_strs(["ns1", "test1"]).unwrap())
             .file_io(FileIO::new_with_memory())
             .runtime(test_runtime())
@@ -722,6 +784,146 @@ mod tests {
             ),
             (2, None, "2")
         );
+    }
+
+    /// A table replaced by one with no UUID is still a different table, on every
+    /// attempt, so the commit fails before reaching the catalog.
+    #[tokio::test]
+    async fn test_commit_fails_when_table_was_replaced_by_one_without_uuid() {
+        let table = setup_test_table("3");
+        let tx = create_test_transaction(&table);
+
+        let mut mock_catalog = MockCatalog::new();
+        mock_catalog
+            .expect_load_table()
+            .returning_st(|_| Box::pin(async move { Ok(make_table_with_uuid(None)) }));
+        mock_catalog.expect_update_table().times(0);
+
+        let err = tx.commit(&mock_catalog).await.unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::CatalogCommitConflicts);
+        assert!(!err.retryable());
+    }
+
+    /// If the table is replaced between the reload and the update, the catalog
+    /// rejects the asserted UUID, and the retry sees the new table and stops.
+    #[tokio::test]
+    async fn test_commit_stops_when_table_is_replaced_during_commit() {
+        let table = setup_test_table("3");
+        let tx = create_test_transaction(&table);
+
+        let loads = Arc::new(AtomicU32::new(0));
+        let mut mock_catalog = MockCatalog::new();
+        mock_catalog.expect_load_table().returning_st(move |_| {
+            let load = loads.fetch_add(1, Ordering::SeqCst);
+            Box::pin(async move {
+                Ok(if load == 0 {
+                    make_v2_table()
+                } else {
+                    make_table_with_uuid(Some("00000000-0000-0000-0000-000000000001"))
+                })
+            })
+        });
+        mock_catalog
+            .expect_update_table()
+            .times(1)
+            .returning_st(|_| {
+                Box::pin(async move {
+                    Err(
+                        Error::new(ErrorKind::CatalogCommitConflicts, "UUID mismatch")
+                            .with_retryable(true),
+                    )
+                })
+            });
+
+        let err = tx.commit(&mock_catalog).await.unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::CatalogCommitConflicts);
+        assert!(!err.retryable());
+    }
+
+    /// Every commit asserts the table's UUID, including for actions that add no
+    /// requirements of their own, so the catalog rejects a table replaced between
+    /// the reload and the update.
+    #[tokio::test]
+    async fn test_commit_asserts_table_uuid() {
+        let table = setup_test_table("0");
+        let uuid = table.metadata().uuid();
+        let tx = create_test_transaction(&table);
+
+        let mut mock_catalog = MockCatalog::new();
+        mock_catalog
+            .expect_load_table()
+            .returning_st(|_| Box::pin(async move { Ok(make_v2_table()) }));
+        mock_catalog
+            .expect_update_table()
+            .times(1)
+            .returning_st(move |mut commit| {
+                Box::pin(async move {
+                    assert_eq!(commit.take_requirements(), vec![
+                        TableRequirement::UuidMatch { uuid }
+                    ]);
+                    Err(Error::new(ErrorKind::Unexpected, "stop"))
+                })
+            });
+
+        let err = tx.commit(&mock_catalog).await.unwrap_err();
+        assert_eq!(err.message(), "stop");
+    }
+
+    /// A transaction must not commit to a table that replaced the one it started
+    /// from under the same name. It fails without retrying, and the new table is
+    /// left unchanged.
+    #[tokio::test]
+    async fn test_commit_fails_when_table_was_replaced() {
+        let catalog = new_memory_catalog().await;
+        let table = make_v3_minimal_table_in_catalog(&catalog).await;
+        let tx = Transaction::new(&table);
+        let tx = tx
+            .fast_append()
+            .add_data_files(vec![
+                DataFileBuilder::default()
+                    .content(DataContentType::Data)
+                    .file_path("test/1.parquet".to_string())
+                    .file_format(DataFileFormat::Parquet)
+                    .file_size_in_bytes(100)
+                    .record_count(10)
+                    .partition(Struct::from_iter([Some(Literal::long(1))]))
+                    .partition_spec_id(0)
+                    .build()
+                    .unwrap(),
+            ])
+            .apply(tx)
+            .unwrap();
+
+        // Another client drops the table and creates a new one with the same name.
+        let ident = table.identifier().clone();
+        catalog.drop_table(&ident).await.unwrap();
+        let metadata = table.metadata();
+        let replacement = catalog
+            .create_table(
+                ident.namespace(),
+                TableCreation::builder()
+                    .name(ident.name().to_string())
+                    .schema((**metadata.current_schema()).clone())
+                    .partition_spec((**metadata.default_partition_spec()).clone())
+                    .format_version(metadata.format_version())
+                    .build(),
+            )
+            .await
+            .unwrap();
+        assert_ne!(replacement.metadata().uuid(), metadata.uuid());
+
+        let err = tx.commit(&catalog).await.unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::CatalogCommitConflicts);
+        assert!(!err.retryable());
+        assert!(
+            err.to_string()
+                .contains("the table was replaced since the transaction started"),
+            "{err}"
+        );
+
+        let current = catalog.load_table(&ident).await.unwrap();
+        assert_eq!(current.metadata().uuid(), replacement.metadata().uuid());
+        assert_eq!(current.metadata().snapshots().count(), 0);
     }
 
     #[tokio::test]
