@@ -150,45 +150,27 @@ impl DeleteVector {
         Ok(DeleteVector { inner })
     }
 
-    /// Serializes this `DeleteVector` into a `deletion-vector-v1` Puffin blob that
-    /// [`DeleteVector::deserialize`] reads back, conforming to the Iceberg Puffin
-    /// `deletion-vector-v1` layout:
+    /// Serializes the positions into a `deletion-vector-v1` Puffin blob, in the layout that
+    /// [`DeleteVector::deserialize`] describes.
     ///
-    /// ```text
-    /// [length: u32 big-endian][magic: D1 D3 39 64][vector][crc: u32 big-endian]
-    /// ```
-    ///
-    /// `length` counts the magic and vector bytes (not itself or the CRC). The CRC-32 is computed
-    /// over the magic and vector. `vector` is the roaring bitmap in the portable 64-bit format: a
-    /// directory of 32-bit key / 32-bit roaring bitmap pairs ordered by unsigned comparison of the
-    /// keys, one bitmap per key. `roaring`'s `RoaringTreemap::serialize_into` emits exactly that
-    /// directory (a `u64` little-endian count followed by ascending `u32`-keyed bitmaps), which the
-    /// round-trip tests verify against [`decode_roaring_directory`].
-    ///
-    /// The roaring vector is written as-is, not run-length-encoded, using sparse-key encoding: only
-    /// the non-empty 32-bit containers are emitted. For the same logical set of positions these
-    /// bytes therefore need not match Iceberg-Java's `BitmapPositionDeleteIndex` output, which
-    /// run-optimizes the bitmap and writes dense keys. Both encodings are `deletion-vector-v1`
-    /// spec-conformant and decode to the same positions, so each side reads back what the other
-    /// writes. Callers that want size-optimal, Java-like blobs should `optimize()` the underlying
-    /// roaring bitmap (`RoaringTreemap::optimize`) before serializing.
-    ///
-    /// This produces the raw blob only; wrapping it in a Puffin `Blob` with the associated
-    /// snapshot and sequence-number properties is handled separately.
+    /// The bitmaps are written in their current form. To write the smaller run-length encoding
+    /// that Iceberg-Java writes, call [`RoaringTreemap::optimize`] before [`DeleteVector::new`].
     ///
     /// # Errors
     ///
-    /// Returns [`ErrorKind::DataInvalid`] if the framed body (the magic plus the vector) would
-    /// exceed `u32::MAX` bytes, since the `deletion-vector-v1` length prefix is a `u32`; reaching
-    /// this requires a deletion vector of roughly 4 GiB, far larger than any realistic set of row
-    /// positions. Returns [`ErrorKind::Unexpected`] if writing the roaring treemap into the
-    /// in-memory buffer fails, which does not happen under Rust's allocator model (an allocation
-    /// failure aborts rather than returning an error); it guards only against a hypothetical future
-    /// change to `roaring`'s API that would make `serialize_into` fallible for an in-memory `Vec`.
-    // Nothing in non-test crate code calls this yet (the delete-vector write path wires it in
-    // later), and `delete_vector` is a private module, so it otherwise reads as dead code.
-    #[allow(unused)]
+    /// Returns [`ErrorKind::DataInvalid`] if a position is above `i64::MAX`, which the format does
+    /// not allow, or if the magic and vector exceed the `u32::MAX` bytes the length prefix can
+    /// hold.
     pub fn serialize(&self) -> Result<Vec<u8>> {
+        if let Some(max) = self.inner.max()
+            && max > i64::MAX as u64
+        {
+            return Err(invalid_data!(
+                "deletion-vector-v1 position {max} exceeds the maximum of {}",
+                i64::MAX
+            ));
+        }
+
         let mut vector = Vec::with_capacity(self.inner.serialized_size());
         self.inner.serialize_into(&mut vector).map_err(|e| {
             Error::new(ErrorKind::Unexpected, "failed to serialize roaring treemap").with_source(e)
@@ -490,21 +472,13 @@ impl BitOrAssign for DeleteVector {
     }
 }
 
-// The single implementation of the `deletion-vector-v1` framing: it prepends the big-endian
-// length prefix and magic, appends the big-endian CRC-32 over the magic and vector, and is shared
-// by `serialize` and by the tests that craft raw roaring directories `serialize` can never emit.
-// Only reachable through `serialize` (dead in non-test builds) and the tests, hence `allow(unused)`.
-#[allow(unused)]
 fn frame_dv_blob(vector: &[u8]) -> Result<Vec<u8>> {
     let body_len = DV_MAGIC_BYTES + vector.len();
-    let mut blob = Vec::with_capacity(DV_LENGTH_PREFIX_BYTES + body_len + DV_CRC_BYTES);
-    let body_len = u32::try_from(body_len).map_err(|_| {
-        Error::new(
-            ErrorKind::DataInvalid,
-            "deletion-vector-v1 body length exceeds u32::MAX",
-        )
+    let length_prefix = u32::try_from(body_len).map_err(|_| {
+        invalid_data!("deletion-vector-v1 body of {body_len} bytes exceeds u32::MAX")
     })?;
-    blob.extend_from_slice(&body_len.to_be_bytes());
+    let mut blob = Vec::with_capacity(DV_LENGTH_PREFIX_BYTES + body_len + DV_CRC_BYTES);
+    blob.extend_from_slice(&length_prefix.to_be_bytes());
     blob.extend_from_slice(&DV_MAGIC);
     blob.extend_from_slice(vector);
     let crc = crc32fast::hash(&blob[DV_LENGTH_PREFIX_BYTES..]);
@@ -911,29 +885,66 @@ mod tests {
         assert_roundtrips(&dv);
     }
 
-    // Spells out the `deletion-vector-v1` framing with literal offsets and magic bytes, guarding
-    // against a drift in the layout that a round trip through our own decoder could mask.
+    // The blobs are the golden files of Iceberg-Java's `TestBitmapPositionDeleteIndex`.
     #[test]
-    fn test_serialize_golden_framing() {
-        let blob = dv_of([1u64, 2, 3]).serialize().unwrap();
+    fn test_serialize_matches_iceberg_java() {
+        let position =
+            |key: u64, container: u64, value: u64| (key << 32) | (container << 16) | value;
+        let all_container_types = [
+            position(0, 0, 5)..position(0, 0, 6),
+            position(0, 0, 7)..position(0, 0, 8),
+            position(0, 1, 1)..position(0, 1, 1000),
+            position(0, 2, 1)..position(0, 2, 0xFFFF),
+            position(1, 0, 10)..position(1, 0, 11),
+            position(1, 0, 20)..position(1, 0, 21),
+            position(1, 1, 10)..position(1, 1, 500),
+            position(1, 2, 1)..position(1, 2, 0xFFFF),
+        ];
+        let i32_max = i32::MAX as u64;
+        let cases = [
+            (vec![], "0000000cd1d339640000000000000000bf18480c"),
+            (
+                vec![1, 3, 5, 7, 9],
+                "0000002ad1d339640100000000000000000000003a3000000100000000000400\
+             1000000001000300050007000900b3fb20be",
+            ),
+            (
+                vec![100, 101, i32_max + 100, i32_max + 101],
+                "00000030d1d339640100000000000000000000003a3000000200000000000100\
+             00800100180000001c000000640065006300640015eb1c7c",
+            ),
+            (
+                all_container_types.into_iter().flatten().collect(),
+                "00000056d1d339640200000000000000000000003b30020006000001000100e6\
+             030200fdff0500070001000100e60301000100fdff010000003b300200060000\
+             01000100e9010200fdff0a00140001000a00e90101000100fdffc89be397",
+            ),
+        ];
 
-        assert_eq!(&blob[4..8], &[0xD1, 0xD3, 0x39, 0x64]);
-        let declared = u32::from_be_bytes(blob[..4].try_into().unwrap());
-        // Everything but the length prefix and the trailing CRC is covered by `declared`.
-        let framing_overhead = DV_LENGTH_PREFIX_BYTES + DV_CRC_BYTES;
-        assert_eq!(declared as usize, blob.len() - framing_overhead);
-        // A successful decode confirms the trailing CRC covers the magic and vector.
-        DeleteVector::deserialize(&blob).expect("golden blob must decode");
+        for (positions, java_blob) in cases {
+            let mut dv = dv_of(positions.iter().copied());
+            dv.inner.optimize();
+            let blob = dv.serialize().unwrap();
+            let hex: String = blob.iter().map(|byte| format!("{byte:02x}")).collect();
+            assert_eq!(hex, java_blob);
+            assert_eq!(
+                sorted(&DeleteVector::deserialize(&blob).unwrap()),
+                positions
+            );
+        }
     }
 
-    // Self-consistent byte stability: re-serializing a decoded blob reproduces the original bytes.
-    // This catches any container-type normalization introduced on the round trip (e.g. array,
-    // bitmap, or run containers being re-chosen on decode) without needing external bytes. The last
-    // case is run-optimized so the RUN-container layout is exercised too.
-    //
-    // A cross-implementation golden fixture produced by Iceberg-Java (asserting byte-level interop
-    // against `BitmapPositionDeleteIndex`) is deliberately deferred to the PR that wires `serialize`
-    // into the Puffin writer (the DeltaWriter #2218 series); we do not fabricate Java bytes here.
+    #[test]
+    fn test_serialize_rejects_positions_above_i64_max() {
+        let max = i64::MAX as u64;
+        assert_roundtrips(&dv_of([max]));
+
+        let err = dv_of([1, max + 1]).serialize().unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::DataInvalid);
+        assert!(err.message().contains("9223372036854775808"), "got: {err}");
+    }
+
+    // Covers array, bitmap and run containers.
     #[test]
     fn test_serialize_deserialize_byte_stable() {
         let mut run_optimized = dv_of(0..10_000);
@@ -947,6 +958,7 @@ mod tests {
             dv_of([42]),
             dv_of([0u64, 5, 100, 1000]),
             dv_of([1u64, (1 << 32) + 5, (1 << 33) + 9]),
+            dv_of((0..5_000).map(|i| i * 3)),
             run_optimized,
         ];
 
