@@ -15,6 +15,7 @@
 // specific language governing permissions and limitations
 // under the License.
 
+use std::cmp::Ordering;
 use std::collections::HashMap;
 use std::ops::Deref;
 use std::sync::{Arc, RwLock};
@@ -27,7 +28,9 @@ use crate::error::invalid_data;
 use crate::metadata_columns::RESERVED_FIELD_ID_DELETE_FILE_PATH;
 use crate::runtime::Runtime;
 use crate::scan::{DeleteFileContext, FileScanTaskDeleteFile};
-use crate::spec::{DataContentType, DataFile, DataFileFormat, PrimitiveLiteral, Struct};
+use crate::spec::{
+    DataContentType, DataFile, DataFileFormat, PrimitiveLiteral, PrimitiveType, Struct,
+};
 use crate::{Error, Result};
 
 /// Index of delete files
@@ -93,6 +96,62 @@ fn referenced_data_file(data_file: &DataFile) -> Option<String> {
         PrimitiveLiteral::String(path) => Some(path.clone()),
         _ => None,
     }
+}
+
+/// Returns false when the column stats prove that no row of `data_file` matches any key in the
+/// equality delete file `delete_file`.
+///
+/// A key must match a row on every equality field, so one field that cannot match is enough.
+/// A field is assumed to match when a count or bound is missing, when the two files' bounds
+/// have different types, or when it is a float or double, whose bounds leave out NaN.
+/// Bounds are trusted to cover every non-null value in their file.
+fn can_contain_eq_deletes(data_file: &DataFile, delete_file: &DataFile) -> bool {
+    let Some(field_ids) = delete_file.equality_ids.as_deref() else {
+        return true;
+    };
+
+    for id in field_ids {
+        let data_nulls = data_file.null_value_counts.get(id).copied();
+        let delete_nulls = delete_file.null_value_counts.get(id).copied();
+
+        // A null key deletes rows that are null in that field.
+        if data_nulls.is_none_or(|n| n > 0) && delete_nulls.is_none_or(|n| n > 0) {
+            continue;
+        }
+
+        let all_null = |file: &DataFile, nulls: Option<u64>| {
+            nulls.is_some_and(|n| file.value_counts.get(id) == Some(&n))
+        };
+        if all_null(data_file, data_nulls) && delete_nulls == Some(0)
+            || all_null(delete_file, delete_nulls) && data_nulls == Some(0)
+        {
+            return false;
+        }
+
+        let (Some(data_lower), Some(data_upper), Some(delete_lower), Some(delete_upper)) = (
+            data_file.lower_bounds.get(id),
+            data_file.upper_bounds.get(id),
+            delete_file.lower_bounds.get(id),
+            delete_file.upper_bounds.get(id),
+        ) else {
+            continue;
+        };
+
+        if matches!(
+            delete_lower.data_type(),
+            PrimitiveType::Float | PrimitiveType::Double
+        ) {
+            continue;
+        }
+
+        if data_lower.partial_cmp(delete_upper) == Some(Ordering::Greater)
+            || delete_lower.partial_cmp(data_upper) == Some(Ordering::Greater)
+        {
+            return false;
+        }
+    }
+
+    true
 }
 
 /// Rebuilds an owned `Error` from the boxed `Error` cached in `DeleteFileIndexState::Failed`.
@@ -322,6 +381,7 @@ impl PopulatedDeleteFileIndex {
             seq_num
                 .map(|seq_num| delete.manifest_entry.sequence_number() > Some(seq_num))
                 .unwrap_or_else(|| true)
+                && can_contain_eq_deletes(data_file, delete.manifest_entry.data_file())
         }) {
             results.push(FileScanTaskDeleteFile::try_from(delete.as_ref())?);
         }
@@ -333,6 +393,7 @@ impl PopulatedDeleteFileIndex {
                     .map(|seq_num| delete.manifest_entry.sequence_number() > Some(seq_num))
                     .unwrap_or_else(|| true)
                     && data_file.partition_spec_id == delete.partition_spec_id
+                    && can_contain_eq_deletes(data_file, delete.manifest_entry.data_file())
             }) {
                 results.push(FileScanTaskDeleteFile::try_from(delete.as_ref())?);
             }
@@ -1497,6 +1558,255 @@ mod tests {
             .file_size_in_bytes(60)
             .build()
             .unwrap()
+    }
+
+    /// Column stats for one field: (field id, lower, upper, null count, value count).
+    type FieldStats = (i32, Option<Datum>, Option<Datum>, Option<u64>, Option<u64>);
+
+    fn with_stats(mut builder: DataFileBuilder, stats: &[FieldStats]) -> DataFile {
+        let mut lower = HashMap::new();
+        let mut upper = HashMap::new();
+        let mut nulls = HashMap::new();
+        let mut values = HashMap::new();
+        for (id, lo, hi, null_count, value_count) in stats {
+            lo.clone().map(|d| lower.insert(*id, d));
+            hi.clone().map(|d| upper.insert(*id, d));
+            null_count.map(|n| nulls.insert(*id, n));
+            value_count.map(|n| values.insert(*id, n));
+        }
+        builder
+            .lower_bounds(lower)
+            .upper_bounds(upper)
+            .null_value_counts(nulls)
+            .value_counts(values)
+            .build()
+            .unwrap()
+    }
+
+    fn data_file_with_stats(stats: &[FieldStats]) -> DataFile {
+        let mut builder = DataFileBuilder::default();
+        builder
+            .file_path(format!("{}-data.parquet", Uuid::new_v4()))
+            .file_format(DataFileFormat::Parquet)
+            .content(DataContentType::Data)
+            .record_count(100)
+            .partition(Struct::empty())
+            .partition_spec_id(0)
+            .file_size_in_bytes(100);
+        with_stats(builder, stats)
+    }
+
+    fn eq_delete_with_stats(stats: &[FieldStats]) -> DataFile {
+        let mut builder = DataFileBuilder::default();
+        builder
+            .file_path(format!("{}_equality_delete.parquet", Uuid::new_v4()))
+            .file_format(DataFileFormat::Parquet)
+            .content(DataContentType::EqualityDeletes)
+            .equality_ids(Some(stats.iter().map(|s| s.0).collect()))
+            .record_count(10)
+            .partition(Struct::empty())
+            .partition_spec_id(0)
+            .file_size_in_bytes(100);
+        with_stats(builder, stats)
+    }
+
+    fn long_stats(id: i32, lo: i64, hi: i64, nulls: u64) -> FieldStats {
+        (
+            id,
+            Some(Datum::long(lo)),
+            Some(Datum::long(hi)),
+            Some(nulls),
+            Some(100),
+        )
+    }
+
+    #[test]
+    fn test_can_contain_eq_deletes() {
+        let cases: Vec<(&str, Vec<FieldStats>, Vec<FieldStats>, bool)> = vec![
+            (
+                "disjoint ranges",
+                vec![long_stats(1, 0, 99, 0)],
+                vec![long_stats(1, 100, 199, 0)],
+                false,
+            ),
+            (
+                "data range above the deletes",
+                vec![long_stats(1, 200, 299, 0)],
+                vec![long_stats(1, 100, 199, 0)],
+                false,
+            ),
+            (
+                "ranges share one value",
+                vec![long_stats(1, 0, 100, 0)],
+                vec![long_stats(1, 100, 199, 0)],
+                true,
+            ),
+            (
+                "both files have nulls",
+                vec![long_stats(1, 0, 99, 5)],
+                vec![long_stats(1, 100, 199, 1)],
+                true,
+            ),
+            (
+                "delete null counts unknown and data has nulls",
+                vec![long_stats(1, 0, 99, 5)],
+                vec![(
+                    1,
+                    Some(Datum::long(100)),
+                    Some(Datum::long(199)),
+                    None,
+                    None,
+                )],
+                true,
+            ),
+            (
+                "data has nulls, the deletes have none, ranges are disjoint",
+                vec![long_stats(1, 0, 99, 5)],
+                vec![long_stats(1, 100, 199, 0)],
+                false,
+            ),
+            (
+                "data null count unknown, the deletes have none, ranges are disjoint",
+                vec![(1, Some(Datum::long(0)), Some(Datum::long(99)), None, None)],
+                vec![long_stats(1, 100, 199, 0)],
+                false,
+            ),
+            (
+                "deletes have null keys, the data has none, ranges are disjoint",
+                vec![long_stats(1, 0, 99, 0)],
+                vec![long_stats(1, 100, 199, 2)],
+                false,
+            ),
+            (
+                "data file is empty",
+                vec![(1, None, None, Some(0), Some(0))],
+                vec![long_stats(1, 0, 99, 0)],
+                false,
+            ),
+            (
+                "data is all null and the deletes have no null key",
+                vec![(1, None, None, Some(100), Some(100))],
+                vec![long_stats(1, 0, 99, 0)],
+                false,
+            ),
+            (
+                "deletes are all null and the data has no nulls",
+                vec![long_stats(1, 0, 99, 0)],
+                vec![(1, None, None, Some(10), Some(10))],
+                false,
+            ),
+            (
+                "data bounds missing",
+                vec![(1, None, None, Some(0), Some(100))],
+                vec![long_stats(1, 100, 199, 0)],
+                true,
+            ),
+            (
+                "bound types differ",
+                vec![(
+                    1,
+                    Some(Datum::int(0)),
+                    Some(Datum::int(99)),
+                    Some(0),
+                    Some(100),
+                )],
+                vec![long_stats(1, 100, 199, 0)],
+                true,
+            ),
+            (
+                "double bounds are not compared",
+                vec![(
+                    1,
+                    Some(Datum::double(0.0)),
+                    Some(Datum::double(1.0)),
+                    Some(0),
+                    Some(100),
+                )],
+                vec![(
+                    1,
+                    Some(Datum::double(5.0)),
+                    Some(Datum::double(6.0)),
+                    Some(0),
+                    Some(10),
+                )],
+                true,
+            ),
+            (
+                "one of two fields is disjoint",
+                vec![long_stats(1, 0, 99, 0), long_stats(2, 0, 99, 0)],
+                vec![long_stats(1, 0, 99, 0), long_stats(2, 500, 599, 0)],
+                false,
+            ),
+            (
+                "string ranges are disjoint",
+                vec![(
+                    1,
+                    Some(Datum::string("a")),
+                    Some(Datum::string("b")),
+                    Some(0),
+                    Some(100),
+                )],
+                vec![(
+                    1,
+                    Some(Datum::string("c")),
+                    Some(Datum::string("d")),
+                    Some(0),
+                    Some(10),
+                )],
+                false,
+            ),
+        ];
+
+        for (name, data_stats, delete_stats, expected) in cases {
+            let data_file = data_file_with_stats(&data_stats);
+            let delete_file = eq_delete_with_stats(&delete_stats);
+            assert_eq!(
+                can_contain_eq_deletes(&data_file, &delete_file),
+                expected,
+                "{name}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_equality_deletes_pruned_by_bounds() {
+        let overlapping = eq_delete_with_stats(&[long_stats(1, 50, 60, 0)]);
+        let disjoint = eq_delete_with_stats(&[long_stats(1, 500, 600, 0)]);
+        let partition = Struct::from_iter([Some(Literal::long(100))]);
+        let mut partitioned_disjoint = eq_delete_with_stats(&[long_stats(1, 500, 600, 0)]);
+        partitioned_disjoint.partition = partition.clone();
+        partitioned_disjoint.partition_spec_id = 1;
+
+        let contexts = vec![
+            DeleteFileContext {
+                manifest_entry: build_added_manifest_entry(2, &overlapping).into(),
+                partition_spec_id: 0,
+                partition_spec: unpartitioned_spec(),
+            },
+            DeleteFileContext {
+                manifest_entry: build_added_manifest_entry(2, &disjoint).into(),
+                partition_spec_id: 0,
+                partition_spec: unpartitioned_spec(),
+            },
+            DeleteFileContext {
+                manifest_entry: build_added_manifest_entry(2, &partitioned_disjoint).into(),
+                partition_spec_id: 1,
+                partition_spec: identity_spec(1, PrimitiveType::Long),
+            },
+        ];
+        let index = PopulatedDeleteFileIndex::new(contexts).unwrap();
+
+        let mut data_file = data_file_with_stats(&[long_stats(1, 0, 99, 0)]);
+        data_file.partition = partition;
+        data_file.partition_spec_id = 1;
+
+        let paths: Vec<String> = index
+            .get_deletes_for_data_file(&data_file, Some(1))
+            .unwrap()
+            .iter()
+            .map(|file| file.file_path().to_string())
+            .collect();
+        assert_eq!(paths, vec![overlapping.file_path().to_string()]);
     }
 
     fn unpartitioned_spec() -> Option<Arc<PartitionSpec>> {
